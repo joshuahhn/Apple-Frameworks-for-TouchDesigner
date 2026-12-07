@@ -45,12 +45,14 @@ struct FormatParams
 {
     FlowUnits units = FlowUnits::OpticalFlowTOP;
     bool visualize = true;
+    bool costOutput = false;
     float gainX = 1.0f;
     float gainY = 1.0f;
 
     bool operator!=(const FormatParams& o) const
     {
         return units != o.units || visualize != o.visualize ||
+               costOutput != o.costOutput ||
                gainX != o.gainX || gainY != o.gainY;
     }
 };
@@ -61,14 +63,17 @@ struct FrameResult
     uint32_t width = 0;
     uint32_t height = 0;
     uint64_t serial = 0;
-    bool rgba = false;   // true=RGBA8可視化 / false=RG32Floatの生フロー
+    OP_PixelFormat pixelFormat = OP_PixelFormat::RG32Float;
 };
 
 struct RawFlowBuffer
 {
-    std::vector<float> data;   // fw * fh * 2 (raw dx, dy in Vision row order)
-    uint32_t width = 0;
-    uint32_t height = 0;
+    std::vector<float> data;   // fw * fh * 2 (raw dx, dy in Vision output grid pixel units, Vision row order)
+    std::vector<float> cost;   // fw * fh (0..255 photometric warp residual when Costoutput=On, else empty)
+    uint32_t width = 0;        // Vision 出力グリッド幅 fw
+    uint32_t height = 0;       // Vision 出力グリッド高 fh
+    uint32_t inWidth = 0;      // 入力画像幅 w
+    uint32_t inHeight = 0;     // 入力画像高 h
     bool flip = true;
     double dt = 0.0;           // 比較した prev→cur 間の実経過時間(秒)
 };
@@ -78,6 +83,8 @@ struct PendingJob
     OP_SmartRef<OP_TOPDownloadResult> download;
     int accuracy = 1;
     bool flip = true;
+    bool keepNetworkOutput = false;
+    bool costOutput = false;
     bool resetPrev = false;
     double timestampSec = 0.0;
 };
@@ -112,6 +119,8 @@ public:
         myExecCount++;
         const bool active = inputs->getParInt("Active") != 0;
         const bool flip = inputs->getParInt("Flip") != 0;
+        const bool keepNetOut = inputs->getParInt("Keepnetout") != 0;
+        const bool costOutput = inputs->getParInt("Costoutput") != 0;
         const bool manualTiming = inputs->getParInt("Manualtiming") != 0;
         const double manualTs = manualTiming ? inputs->getParDouble("Timestamp") : 0.0;
         inputs->enablePar("Timestamp", manualTiming);
@@ -128,6 +137,7 @@ public:
         FormatParams fmt;
         fmt.units = units;
         fmt.visualize = visualize;
+        fmt.costOutput = costOutput;
         fmt.gainX = std::isfinite(gx) ? (float)gx : 1.0f;
         fmt.gainY = std::isfinite(gy) ? (float)gy : 1.0f;
 
@@ -136,17 +146,19 @@ public:
                            : (strcmp(a, "high") == 0)     ? 2
                            : (strcmp(a, "medium") == 0)   ? 1 : 0;
 
+        const OP_TOPInput* top = inputs->getInputTOP(0);
+        const bool isRunning = active && (top != nullptr);
+
         if (!myFormatInitialized || fmt != myLastFormat) {
             std::lock_guard<std::mutex> lock(myMutex);
             myReqFormat = fmt;
-            if (myFormatInitialized)
+            if (myFormatInitialized && isRunning)
                 myReformatRequested = true;
             myFormatInitialized = true;
             myLastFormat = fmt;
-            myCond.notify_one();
+            if (isRunning)
+                myCond.notify_one();
         }
-
-        const OP_TOPInput* top = inputs->getInputTOP(0);
 
         auto markResetPrev = [this] {
             myNeedsResetPrev = true;
@@ -188,22 +200,63 @@ public:
         myManualTimingInitialized = true;
         myLastManualTiming = manualTiming;
 
-        bool shouldSubmit = false;
-        if (active && top) {
-            if (manualTiming) {
-                if (std::isfinite(manualTs)) {
-                    if (!myHasAcceptedManualTs) {
-                        shouldSubmit = true;
-                    } else if (manualTs < myLastAcceptedManualTs) {
-                        myNeedsResetPrev = true;
-                        shouldSubmit = true;
-                    } else if (manualTs > myLastAcceptedManualTs) {
-                        shouldSubmit = true;
-                    }
+        // 停止(Active=Off)または入力切断(!top)時:
+        // 1) Generation を進めて in-flight 結果の回写と旧キャッシュ再利用を遮断
+        // 2) 帰零フレームを1回だけ上載し、以後は同サイズ・同フォーマットなら上載をスキップ
+        if (!isRunning) {
+            if (!myInactiveCleared) {
+                {
+                    std::lock_guard<std::mutex> lock(myMutex);
+                    ++myGeneration;
+                    myHasPending = false;
+                    myPending.download.release();
+                    myReformatRequested = false;
+                    myClearWorkerRequested = true;
+                    myResult.data.clear();
+                    myErrorMsg.clear();
+                    myWarningMsg.clear();
                 }
-            } else {
-                shouldSubmit = (top->totalCooks != myLastCookSeen);
+                myCond.notify_one();
+                myLastDtSec = 0.0f;
+                myInactiveCleared = true;
+                myZeroUploaded = false;
             }
+
+            const OP_PixelFormat targetFmt = targetOutputFormat(fmt);
+            const uint32_t targetW = (!top || myLastUploadW == 0) ? 1u : myLastUploadW;
+            const uint32_t targetH = (!top || myLastUploadH == 0) ? 1u : myLastUploadH;
+            if (!myZeroUploaded || myZeroUploadW != targetW ||
+                myZeroUploadH != targetH || myZeroUploadFormat != targetFmt) {
+                if (uploadZeroFrame(output, targetW, targetH, targetFmt)) {
+                    myZeroUploaded = true;
+                    myZeroUploadW = targetW;
+                    myZeroUploadH = targetH;
+                    myZeroUploadFormat = targetFmt;
+                }
+            }
+            return;
+        }
+
+        if (myInactiveCleared) {
+            myInactiveCleared = false;
+            myZeroUploaded = false;
+            myNeedsResetPrev = true;
+        }
+
+        bool shouldSubmit = false;
+        if (manualTiming) {
+            if (std::isfinite(manualTs)) {
+                if (!myHasAcceptedManualTs) {
+                    shouldSubmit = true;
+                } else if (manualTs < myLastAcceptedManualTs) {
+                    myNeedsResetPrev = true;
+                    shouldSubmit = true;
+                } else if (manualTs > myLastAcceptedManualTs) {
+                    shouldSubmit = true;
+                }
+            }
+        } else {
+            shouldSubmit = (top->totalCooks != myLastCookSeen);
         }
 
         if (shouldSubmit) {
@@ -222,6 +275,8 @@ public:
                     myPending.download = std::move(dl);
                     myPending.accuracy = accuracy;
                     myPending.flip = flip;
+                    myPending.keepNetworkOutput = keepNetOut;
+                    myPending.costOutput = costOutput;
                     myPending.resetPrev = myNeedsResetPrev;
                     myPending.timestampSec = tsSec;
                     myNeedsResetPrev = false;
@@ -251,14 +306,15 @@ public:
         info.textureDesc.texDim = OP_TexDim::e2D;
         info.textureDesc.width = frame.width;
         info.textureDesc.height = frame.height;
-        info.textureDesc.pixelFormat =
-            frame.rgba ? OP_PixelFormat::RGBA8Fixed : OP_PixelFormat::RG32Float;
+        info.textureDesc.pixelFormat = frame.pixelFormat;
         OP_SmartRef<TOP_Buffer> buf =
             myContext->createOutputBuffer(frame.data.size(), TOP_BufferFlags::None, nullptr);
         if (!buf)
             return;
         memcpy(buf->data, frame.data.data(), frame.data.size());
         output->uploadBuffer(&buf, info, nullptr);
+        myLastUploadW = frame.width;
+        myLastUploadH = frame.height;
     }
 
     void setupParameters(OP_ParameterManager* manager, void*) override
@@ -336,6 +392,20 @@ public:
             p.defaultValues[0] = 1;
             manager->appendToggle(p);
         }
+        {
+            OP_NumericParameter p("Keepnetout");
+            p.label = "Keep Network Output";
+            p.page = "Vision Flow";
+            p.defaultValues[0] = 0;
+            manager->appendToggle(p);
+        }
+        {
+            OP_NumericParameter p("Costoutput");
+            p.label = "Cost Output (B Channel)";
+            p.page = "Vision Flow";
+            p.defaultValues[0] = 0;
+            manager->appendToggle(p);
+        }
     }
 
     int32_t getNumInfoCHOPChans(void*) override { return 5; }
@@ -368,9 +438,82 @@ public:
     }
 
 private:
-    void setStatusMessages(const std::string& err, const std::string& warn)
+    static OP_PixelFormat targetOutputFormat(const FormatParams& fmt)
+    {
+        if (fmt.visualize)
+            return OP_PixelFormat::RGBA8Fixed;
+        return fmt.costOutput ? OP_PixelFormat::RGBA32Float : OP_PixelFormat::RG32Float;
+    }
+
+    bool uploadZeroFrame(TOP_Output* output, uint32_t w, uint32_t h, OP_PixelFormat pixelFormat)
+    {
+        const size_t pixelCount = (size_t)w * h;
+        size_t byteSize = 0;
+        if (pixelFormat == OP_PixelFormat::RGBA8Fixed) {
+            byteSize = pixelCount * 4;
+        } else if (pixelFormat == OP_PixelFormat::RGBA32Float) {
+            byteSize = pixelCount * 4 * sizeof(float);
+        } else {
+            pixelFormat = OP_PixelFormat::RG32Float;
+            byteSize = pixelCount * 2 * sizeof(float);
+        }
+
+        OP_SmartRef<TOP_Buffer> buf =
+            myContext->createOutputBuffer(byteSize, TOP_BufferFlags::None, nullptr);
+        if (!buf)
+            return false;
+
+        if (pixelFormat == OP_PixelFormat::RGBA8Fixed) {
+            uint8_t* dst = (uint8_t*)buf->data;
+            for (size_t i = 0; i < pixelCount; i++) {
+                dst[i * 4 + 0] = 0;
+                dst[i * 4 + 1] = 0;
+                dst[i * 4 + 2] = 0;
+                dst[i * 4 + 3] = 255;
+            }
+        } else if (pixelFormat == OP_PixelFormat::RGBA32Float) {
+            float* dst = (float*)buf->data;
+            for (size_t i = 0; i < pixelCount; i++) {
+                dst[i * 4 + 0] = 0.0f;
+                dst[i * 4 + 1] = 0.0f;
+                dst[i * 4 + 2] = 0.0f;
+                dst[i * 4 + 3] = 1.0f;
+            }
+        } else {
+            memset(buf->data, 0, byteSize);
+        }
+
+        TOP_UploadInfo info;
+        info.textureDesc.texDim = OP_TexDim::e2D;
+        info.textureDesc.width = w;
+        info.textureDesc.height = h;
+        info.textureDesc.pixelFormat = pixelFormat;
+        output->uploadBuffer(&buf, info, nullptr);
+        return true;
+    }
+
+    void clearWorkerState()
+    {
+        myPrevDownload.release();
+        myPrevW = 0;
+        myPrevH = 0;
+        myHasPrevTimestamp = false;
+        myPrevTimestampSec = 0.0;
+        myLastRawFlow.data.clear();
+        myLastRawFlow.cost.clear();
+        myLastRawFlow.width = 0;
+        myLastRawFlow.height = 0;
+        myLastRawFlow.inWidth = 0;
+        myLastRawFlow.inHeight = 0;
+        myLastRawFlow.dt = 0.0;
+        myLastDtSec = 0.0f;
+    }
+
+    void setStatusMessages(uint64_t jobGen, const std::string& err, const std::string& warn)
     {
         std::lock_guard<std::mutex> lock(myMutex);
+        if (jobGen != myGeneration)
+            return;
         myErrorMsg = err;
         myWarningMsg = warn;
     }
@@ -379,17 +522,24 @@ private:
     {
         while (true) {
             PendingJob job;
+            bool doClear = false;
             bool hasJob = false;
             bool reformatOnly = false;
+            uint64_t jobGen = 0;
             FormatParams fmt;
             {
                 std::unique_lock<std::mutex> lock(myMutex);
                 myCond.wait(lock, [this] {
-                    return myQuit || myHasPending || myReformatRequested;
+                    return myQuit || myClearWorkerRequested || myHasPending || myReformatRequested;
                 });
                 if (myQuit)
                     return;
+                jobGen = myGeneration;
                 fmt = myReqFormat;
+                if (myClearWorkerRequested) {
+                    myClearWorkerRequested = false;
+                    doClear = true;
+                }
                 if (myHasPending) {
                     job = std::move(myPending);
                     myHasPending = false;
@@ -402,10 +552,13 @@ private:
                 myBusy = true;
             }
 
+            if (doClear)
+                clearWorkerState();
+
             FrameResult result;
             if (hasJob) {
                 const auto t0 = std::chrono::steady_clock::now();
-                analyze(job, fmt, result);
+                analyze(job, jobGen, fmt, result);
                 myAnalyzeMs = std::chrono::duration<float, std::milli>(
                                   std::chrono::steady_clock::now() - t0).count();
                 myAnalyzeCount++;
@@ -413,18 +566,27 @@ private:
                 formatFlow(myLastRawFlow, fmt, result);
             }
 
+            bool stale = false;
             {
                 std::lock_guard<std::mutex> lock(myMutex);
-                if (!result.data.empty()) {
+                if (jobGen != myGeneration) {
+                    stale = true;
+                } else if (!result.data.empty()) {
                     result.serial = ++mySerial;
                     myResult = std::move(result);
                 }
+                if (!stale)
+                    myBusy = false;
+            }
+            if (stale) {
+                clearWorkerState();
+                std::lock_guard<std::mutex> lock(myMutex);
                 myBusy = false;
             }
         }
     }
 
-    void analyze(PendingJob& job, const FormatParams& fmt, FrameResult& out)
+    void analyze(PendingJob& job, uint64_t jobGen, const FormatParams& fmt, FrameResult& out)
     {
         if (job.resetPrev) {
             myPrevDownload.release();
@@ -440,7 +602,7 @@ private:
         const uint32_t h = job.download->textureDesc.height;
         const size_t requiredBytes = (size_t)w * h * 4;
         if (!curData || w == 0 || h == 0 || job.download->size < requiredBytes) {
-            setStatusMessages("", "VisionFlow: invalid or undersized input download buffer.");
+            setStatusMessages(jobGen, "", "VisionFlow: invalid or undersized input download buffer.");
             return;
         }
 
@@ -476,16 +638,29 @@ private:
                           : (job.accuracy == 1) ? VNGenerateOpticalFlowRequestComputationAccuracyMedium
                                                 : VNGenerateOpticalFlowRequestComputationAccuracyLow;
                         request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float;
+                        request.keepNetworkOutput = job.keepNetworkOutput ? YES : NO;
 
                         VNImageRequestHandler* handler =
                             [[VNImageRequestHandler alloc] initWithCVPixelBuffer:prev options:@{}];
                         NSError* nsError = nil;
                         if ([handler performRequests:@[request] error:&nsError]) {
-                            setStatusMessages("", "");
                             VNPixelBufferObservation* obs = request.results.firstObject;
-                            if (obs && copyRawFlow(obs.pixelBuffer, job.flip, dt, myLastRawFlow)) {
+                            std::string copyWarn;
+                            if (obs && copyRawFlow(obs.pixelBuffer, w, h, job.flip, dt,
+                                                   myLastRawFlow, copyWarn)) {
+                                setStatusMessages(jobGen, "", copyWarn);
+                                if (job.costOutput) {
+                                    computeCost((const uint8_t*)prevData, (const uint8_t*)curData,
+                                                w, h, myLastRawFlow);
+                                } else {
+                                    myLastRawFlow.cost.clear();
+                                }
                                 myLastDtSec = (float)dt;
                                 formatFlow(myLastRawFlow, fmt, out);
+                            } else {
+                                setStatusMessages(jobGen, "", copyWarn.empty()
+                                    ? "VisionFlow: empty or unsupported Vision flow observation."
+                                    : copyWarn);
                             }
                         } else {
                             std::string msg = "VNGenerateOpticalFlowRequest failed";
@@ -493,10 +668,10 @@ private:
                                 msg += ": ";
                                 msg += nsError.localizedDescription.UTF8String;
                             }
-                            setStatusMessages(msg, "");
+                            setStatusMessages(jobGen, msg, "");
                         }
                     } else {
-                        setStatusMessages("", "VisionFlow: CVPixelBufferCreateWithBytes failed.");
+                        setStatusMessages(jobGen, "", "VisionFlow: CVPixelBufferCreateWithBytes failed.");
                     }
                     if (cur)
                         CVPixelBufferRelease(cur);
@@ -532,7 +707,82 @@ private:
         b = (uint8_t)std::clamp(bf * 255.0f, 0.0f, 255.0f);
     }
 
-    static bool copyRawFlow(CVPixelBufferRef flow, bool flip, double dt, RawFlowBuffer& dstRaw)
+    static inline float sampleLumaBilinear(const uint8_t* bgra, uint32_t w, uint32_t h,
+                                           float x, float y)
+    {
+        const float xc = std::clamp(x, 0.0f, (float)(w - 1));
+        const float yc = std::clamp(y, 0.0f, (float)(h - 1));
+        const uint32_t x0 = (uint32_t)xc;
+        const uint32_t y0 = (uint32_t)yc;
+        const uint32_t x1 = std::min(x0 + 1, w - 1);
+        const uint32_t y1 = std::min(y0 + 1, h - 1);
+        const float fx = xc - (float)x0;
+        const float fy = yc - (float)y0;
+
+        auto lumaAt = [bgra, w](uint32_t px, uint32_t py) -> float {
+            const uint8_t* p = bgra + ((size_t)py * w + px) * 4;
+            return 0.114f * (float)p[0] + 0.587f * (float)p[1] + 0.299f * (float)p[2];
+        };
+
+        const float l00 = lumaAt(x0, y0);
+        const float l10 = lumaAt(x1, y0);
+        const float l01 = lumaAt(x0, y1);
+        const float l11 = lumaAt(x1, y1);
+        const float top = l00 + (l10 - l00) * fx;
+        const float bot = l01 + (l11 - l01) * fx;
+        return top + (bot - top) * fy;
+    }
+
+    // Forward-flow photometric warp residual (0..255, B channel 互換)。
+    // 実測により Vision の keepNetworkOutput=YES は出力グリッド画素 (fw, fh) 単位で返すため、
+    // 入力画像ピクセル単位への換算係数 scaleX = w/fw, scaleY = h/fh を適用してサンプリングする。
+    static void computeCost(const uint8_t* prevBGRA, const uint8_t* curBGRA,
+                            uint32_t w, uint32_t h, RawFlowBuffer& raw)
+    {
+        const uint32_t fw = raw.width;
+        const uint32_t fh = raw.height;
+        if (!prevBGRA || !curBGRA || w == 0 || h == 0 || fw == 0 || fh == 0 || raw.data.empty()) {
+            raw.cost.clear();
+            return;
+        }
+
+        const bool sameSize = (fw == w && fh == h);
+        const float scaleX = sameSize ? 1.0f : ((float)w / (float)fw);
+        const float scaleY = sameSize ? 1.0f : ((float)h / (float)fh);
+        const float maxX = (float)(w - 1);
+        const float maxY = (float)(h - 1);
+
+        raw.cost.resize((size_t)fw * fh);
+        const float* flow = raw.data.data();
+        float* dstCost = raw.cost.data();
+
+        for (uint32_t fy = 0; fy < fh; fy++) {
+            const float py = sameSize ? (float)fy : (((float)fy + 0.5f) * scaleY - 0.5f);
+            const float* frow = flow + (size_t)fy * fw * 2;
+            float* crow = dstCost + (size_t)fy * fw;
+            for (uint32_t fx = 0; fx < fw; fx++) {
+                const float px = sameSize ? (float)fx : (((float)fx + 0.5f) * scaleX - 0.5f);
+                const float dxIn = frow[fx * 2 + 0] * scaleX;
+                const float dyIn = frow[fx * 2 + 1] * scaleY;
+                const float cx = px + dxIn;
+                const float cy = py + dyIn;
+                if (!std::isfinite(cx) || !std::isfinite(cy) ||
+                    cx < 0.0f || cx > maxX || cy < 0.0f || cy > maxY) {
+                    crow[fx] = 255.0f;
+                } else {
+                    const float lPrev = sampleLumaBilinear(prevBGRA, w, h, px, py);
+                    const float lCur = sampleLumaBilinear(curBGRA, w, h, cx, cy);
+                    crow[fx] = std::round(std::clamp(std::fabs(lPrev - lCur), 0.0f, 255.0f));
+                }
+            }
+        }
+    }
+
+    // Vision のフロー CVPixelBuffer を float2 配列にコピー。
+    // keepNetworkOutput=NO  → kCVPixelFormatType_TwoComponent32Float (2C0f)
+    // keepNetworkOutput=YES → outputPixelFormat は無視され kCVPixelFormatType_TwoComponent16Half (2C0h) が返る
+    static bool copyRawFlow(CVPixelBufferRef flow, uint32_t inW, uint32_t inH,
+                            bool flip, double dt, RawFlowBuffer& dstRaw, std::string& warnOut)
     {
         if (!flow)
             return false;
@@ -540,20 +790,47 @@ private:
         const uint32_t fw = (uint32_t)CVPixelBufferGetWidth(flow);
         const uint32_t fh = (uint32_t)CVPixelBufferGetHeight(flow);
         const size_t stride = CVPixelBufferGetBytesPerRow(flow);
+        const OSType pixFmt = CVPixelBufferGetPixelFormatType(flow);
         const uint8_t* src = (const uint8_t*)CVPixelBufferGetBaseAddress(flow);
         bool ok = false;
         if (src && fw && fh) {
-            dstRaw.width = fw;
-            dstRaw.height = fh;
-            dstRaw.flip = flip;
-            dstRaw.dt = dt;
-            dstRaw.data.resize((size_t)fw * fh * 2);
-            float* dst = dstRaw.data.data();
-            for (uint32_t y = 0; y < fh; y++) {
-                const float* row = (const float*)(src + (size_t)y * stride);
-                memcpy(dst + (size_t)y * fw * 2, row, (size_t)fw * 2 * sizeof(float));
+            if (pixFmt == kCVPixelFormatType_TwoComponent32Float &&
+                stride >= (size_t)fw * 2 * sizeof(float)) {
+                dstRaw.width = fw;
+                dstRaw.height = fh;
+                dstRaw.inWidth = inW;
+                dstRaw.inHeight = inH;
+                dstRaw.flip = flip;
+                dstRaw.dt = dt;
+                dstRaw.data.resize((size_t)fw * fh * 2);
+                float* dst = dstRaw.data.data();
+                for (uint32_t y = 0; y < fh; y++) {
+                    const float* row = (const float*)(src + (size_t)y * stride);
+                    memcpy(dst + (size_t)y * fw * 2, row, (size_t)fw * 2 * sizeof(float));
+                }
+                ok = true;
+            } else if (pixFmt == kCVPixelFormatType_TwoComponent16Half &&
+                       stride >= (size_t)fw * 2 * sizeof(_Float16)) {
+                dstRaw.width = fw;
+                dstRaw.height = fh;
+                dstRaw.inWidth = inW;
+                dstRaw.inHeight = inH;
+                dstRaw.flip = flip;
+                dstRaw.dt = dt;
+                dstRaw.data.resize((size_t)fw * fh * 2);
+                float* dst = dstRaw.data.data();
+                for (uint32_t y = 0; y < fh; y++) {
+                    const _Float16* row = (const _Float16*)(src + (size_t)y * stride);
+                    float* drow = dst + (size_t)y * fw * 2;
+                    for (uint32_t x = 0; x < fw; x++) {
+                        drow[x * 2 + 0] = (float)row[x * 2 + 0];
+                        drow[x * 2 + 1] = (float)row[x * 2 + 1];
+                    }
+                }
+                ok = true;
+            } else {
+                warnOut = "VisionFlow: unsupported Vision flow CVPixelBuffer format.";
             }
-            ok = true;
         }
         CVPixelBufferUnlockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
         return ok;
@@ -563,56 +840,86 @@ private:
     {
         const uint32_t fw = raw.width;
         const uint32_t fh = raw.height;
+        const uint32_t inW = (raw.inWidth > 0) ? raw.inWidth : fw;
+        const uint32_t inH = (raw.inHeight > 0) ? raw.inHeight : fh;
         const bool flip = raw.flip;
         if (raw.data.empty() || fw == 0 || fh == 0)
             return;
 
+        // 実測により Vision の keepNetworkOutput=YES は出力グリッド画素 (fw, fh) 単位で返す。
+        // 入力画像ピクセルへの換算係数 (inW/fw, inH/fh) を掛けることで、Keepnetout On/Off 間で
+        // Optical Flow TOP / UV / Pixels 各モードの物理単位を完全一致させる。
+        const double scaleX = (double)inW / (double)fw;
+        const double scaleY = (double)inH / (double)fh;
+
         const float* src = raw.data.data();
         out.width = fw;
         out.height = fh;
-        out.rgba = fmt.visualize;
 
         const float ySign = flip ? -1.0f : 1.0f;
 
         if (!fmt.visualize) {
-            out.data.resize((size_t)fw * fh * 2 * sizeof(float));
-            float* dst = (float*)out.data.data();
-
             float su = 0.0f;
             float sv = 0.0f;
             switch (fmt.units) {
                 case FlowUnits::OpticalFlowTOP:
                     if (raw.dt > 1e-6 && std::isfinite(raw.dt)) {
-                        const double invWdt = 1.0 / ((double)fw * raw.dt);
-                        su = (float)(invWdt * (double)fmt.gainX);
-                        sv = (float)(invWdt * (double)ySign * (double)fmt.gainY);
+                        const double invInWdt = 1.0 / ((double)inW * raw.dt);
+                        su = (float)(scaleX * invInWdt * (double)fmt.gainX);
+                        sv = (float)(scaleY * invInWdt * (double)ySign * (double)fmt.gainY);
                     }
                     break;
                 case FlowUnits::UV:
-                    su = fmt.gainX / (float)fw;
-                    sv = (ySign * fmt.gainY) / (float)fh;
+                    su = (float)((scaleX / (double)inW) * (double)fmt.gainX);
+                    sv = (float)((scaleY / (double)inH) * (double)ySign * (double)fmt.gainY);
                     break;
                 case FlowUnits::Pixels:
-                    su = fmt.gainX;
-                    sv = ySign * fmt.gainY;
+                    su = (float)(scaleX * (double)fmt.gainX);
+                    sv = (float)(scaleY * (double)ySign * (double)fmt.gainY);
                     break;
             }
 
-            for (uint32_t y = 0; y < fh; y++) {
-                const float* row = src + (size_t)y * fw * 2;
-                const uint32_t dstY = flip ? (fh - 1 - y) : y;
-                float* drow = dst + (size_t)dstY * fw * 2;
-                for (uint32_t x = 0; x < fw; x++) {
-                    drow[x * 2 + 0] = row[x * 2 + 0] * su;
-                    drow[x * 2 + 1] = row[x * 2 + 1] * sv;
+            if (!fmt.costOutput) {
+                out.pixelFormat = OP_PixelFormat::RG32Float;
+                out.data.resize((size_t)fw * fh * 2 * sizeof(float));
+                float* dst = (float*)out.data.data();
+                for (uint32_t y = 0; y < fh; y++) {
+                    const float* row = src + (size_t)y * fw * 2;
+                    const uint32_t dstY = flip ? (fh - 1 - y) : y;
+                    float* drow = dst + (size_t)dstY * fw * 2;
+                    for (uint32_t x = 0; x < fw; x++) {
+                        drow[x * 2 + 0] = row[x * 2 + 0] * su;
+                        drow[x * 2 + 1] = row[x * 2 + 1] * sv;
+                    }
+                }
+            } else {
+                out.pixelFormat = OP_PixelFormat::RGBA32Float;
+                out.data.resize((size_t)fw * fh * 4 * sizeof(float));
+                float* dst = (float*)out.data.data();
+                const bool hasCost = (raw.cost.size() == (size_t)fw * fh);
+                const float* costSrc = hasCost ? raw.cost.data() : nullptr;
+                for (uint32_t y = 0; y < fh; y++) {
+                    const float* row = src + (size_t)y * fw * 2;
+                    const float* crow = hasCost ? (costSrc + (size_t)y * fw) : nullptr;
+                    const uint32_t dstY = flip ? (fh - 1 - y) : y;
+                    float* drow = dst + (size_t)dstY * fw * 4;
+                    for (uint32_t x = 0; x < fw; x++) {
+                        drow[x * 4 + 0] = row[x * 2 + 0] * su;
+                        drow[x * 4 + 1] = row[x * 2 + 1] * sv;
+                        drow[x * 4 + 2] = crow ? crow[x] : 0.0f;
+                        drow[x * 4 + 3] = 1.0f;
+                    }
                 }
             }
         } else {
+            out.pixelFormat = OP_PixelFormat::RGBA8Fixed;
+            const float sx = (float)scaleX;
+            const float sy = (float)scaleY;
             float maxMagSq = 0.0f;
             const size_t pixelCount = (size_t)fw * fh;
             for (size_t i = 0; i < pixelCount; i++) {
-                const float dx = src[i * 2 + 0];
-                const float dy = src[i * 2 + 1];
+                const float dx = src[i * 2 + 0] * sx;
+                const float dy = src[i * 2 + 1] * sy;
                 const float m2 = dx * dx + dy * dy;
                 if (m2 > maxMagSq)
                     maxMagSq = m2;
@@ -626,8 +933,8 @@ private:
                 const uint32_t dstY = flip ? (fh - 1 - y) : y;
                 uint8_t* drow = dst + (size_t)dstY * fw * 4;
                 for (uint32_t x = 0; x < fw; x++) {
-                    const float dx = row[x * 2 + 0];
-                    const float dy = row[x * 2 + 1];
+                    const float dx = row[x * 2 + 0] * sx;
+                    const float dy = row[x * 2 + 1] * sy;
                     const float sdy = ySign * dy;
                     const float mag = sqrtf(dx * dx + dy * dy);
                     float ang = atan2f(sdy, dx) / (2.0f * (float)M_PI);
@@ -652,7 +959,9 @@ private:
     bool myQuit = false;
     bool myHasPending = false;
     bool myReformatRequested = false;
+    bool myClearWorkerRequested = false;
     bool myBusy = false;
+    uint64_t myGeneration = 0;
     PendingJob myPending;
     FormatParams myReqFormat;
     FrameResult myResult;
@@ -661,6 +970,11 @@ private:
     std::string myWarningMsg;
 
     uint64_t myUploadedSerial = 0;
+    uint32_t myLastUploadW = 0, myLastUploadH = 0;
+    bool myInactiveCleared = false;
+    bool myZeroUploaded = false;
+    uint32_t myZeroUploadW = 0, myZeroUploadH = 0;
+    OP_PixelFormat myZeroUploadFormat = OP_PixelFormat::Invalid;
     int64_t myLastCookSeen = -1;
     uint32_t myLastOpId = 0;
     bool myHasInput = false;
