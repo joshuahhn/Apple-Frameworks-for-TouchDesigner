@@ -1,144 +1,153 @@
 # Vision Flow TOP
 
-**English** | [日本語](#日本語)
+**English** | [繁體中文](#繁體中文)
 
 ## English
 
-Produces an **optical flow (motion vector field)** from consecutive frames of the input TOP.
-**The macOS answer to the Windows+NVIDIA-only Optical Flow TOP.** Uses
-`VNGenerateOpticalFlowRequest`.
+Produces an **optical flow (motion vector field)** from consecutive frames of the input TOP using Apple Vision's `VNGenerateOpticalFlowRequest` (`VNGenerateOpticalFlowRequestRevision2`).
+**The macOS alternative to TouchDesigner's Windows+NVIDIA-only Optical Flow TOP**, designed to work directly with downstream operators such as `particlesGpu`.
 
-### Measured (M2, 1280x720, Accuracy = Medium)
+### Output & Units
 
-- Analysis about 64 ms → **roughly 15 fps**. It runs asynchronously so TD itself stays at 60 fps
-- The output is RG32Float at the input's resolution
+- **Direction**: **Forward flow (`prev → cur`)**. Moving right produces `+R`, moving up produces `+G` (`+y Up`), consistent across all unit modes and regardless of `Flip Image Vertically`.
+- **`Output = Visualize (Color)` (default)**: RGBA8 colour visualisation (hue = screen-space direction, brightness = speed, auto-scaled per frame).
+- **`Output = Flow Vectors (RG32Float)`**: 2-channel `RG32Float` texture (`R = dx`, `G = dy`, all `+y Up`):
 
-### Output
+| Output Units | Formula | Notes |
+|---|---|---|
+| **Optical Flow TOP (Width/s, +y Up)** *(default)* | `R = (dx / (W * dt)) * GainX`<br>`G = (sdy / (W * dt)) * GainY` | Both axes divided by image width `W` and elapsed time `dt` (s). Matches native Optical Flow TOP & `particlesGpu`. Outputs `0` when `dt <= 1e-6` or non-finite to prevent `NaN`/`Inf`. |
+| **UV (Normalized, +v Up)** | `R = (dx / W) * GainX`<br>`G = (sdy / H) * GainY` | Per-analyzed-pair displacement normalised by resolution (`+v` up). |
+| **Pixels (+y Up)** | `R = dx * GainX`<br>`G = sdy * GainY` | Displacement in pixels (`+y` up). |
 
-A two-channel RG32Float texture. R = dx, G = dy (movement from the previous frame to this one).
+Where `sdy = flip ? -dy : dy` aligns Vision's vertical axis with TouchDesigner's `+y Up` screen coordinates.
 
-| Units | Value |
-|---|---|
-| UV (default) | Normalised by resolution. **+v is up on screen** (consistent with TD's uv; the sign is flipped from Vision's downward y) |
-| Pixels | Vision's raw values (in pixels; +y is down on screen) |
+### Timing (`dt`)
 
-Example: at 60 fps, motion of 22% of the frame width per second → dx ≈ 0.0037/frame in UV units
-(confirmed to match).
+- **`Manual Timing = Off` (default)**: `dt` is measured automatically using `std::chrono::steady_clock` between submitted frames.
+- **`Manual Timing = On`**: Drive `Timestamp` (seconds) with `absTime.seconds` or your movie's playback timestamp for offline / non-realtime or frame-locked workflows:
+  - Identical `Timestamp` values are skipped (no redundant submission).
+  - Backward jumps (seek / loop) automatically reset the previous frame cleanly without spikes or `NaN`/`Inf`.
 
 ### Parameters
 
 | Name | Description |
 |---|---|
-| Active | Analysis On/Off |
-| Accuracy | Low / Medium (default) / High / Very High. Higher is slower |
-| **Output** | **Visualize (RGBA8, colour visualisation, default) / Flow Vectors (RG32Float, for downstream use)** |
-| Output Units | UV / Pixels (only meaningful in Flow mode) |
-| Flip Image Vertically | Flip the input (default On, required) |
+| Active | Analysis On/Off. Toggling resets the previous frame. |
+| Accuracy | Low (Fast) / Medium *(default)* / High / Very High (Slow). Higher is slower. |
+| **Output** | **Visualize (Color)** *(RGBA8, default)* / **Flow Vectors (RG32Float)** *(for downstream use)* |
+| **Output Units** | **Optical Flow TOP (Width/s, +y Up)** *(default)* / **UV (Normalized, +v Up)** / **Pixels (+y Up)** |
+| **Gain** | XY multiplier for flow vectors *(default `1.0, 1.0`, slider `0.0–5.0`)*. Applies immediately even on paused input. |
+| Manual Timing | Toggle manual timestamping *(default Off)*. |
+| Timestamp | Input timestamp in seconds *(default `0.0`, enabled only when `Manual Timing` is On)*. |
+| Flip Image Vertically | Flip the downloaded texture for Vision *(default On)*. Output row order and `+y Up` sign stay consistent either way. |
 
 ### Info CHOP
 
-`executes / submits / analyzes / analyze_ms`
+5 channels: `executes`, `submits`, `analyzes`, `analyze_ms`, `dt` (elapsed seconds between the last analyzed frame pair).
 
-### When the picture looks black (important)
+### When the picture looks black / tuning magnitude
 
-**The easy answer: set `Output` to `Visualize (Color)`.** Motion is shown directly as colour
-(hue = direction, brightness = speed) with no amplification node. Switch to `Flow` only when you
-need the raw vectors downstream.
+**Quickest preview: keep `Output` on `Visualize (Color)`.** Switch to `Flow Vectors (RG32Float)` when feeding downstream operators (e.g. `particlesGpu`, Displace TOP, shaders).
 
-The raw optical flow output (`Flow`) is a motion vector field, so **looking almost black is
-normal**. Nvidia's Optical Flow TOP behaves the same way. Check the following:
+Raw optical flow (`Flow Vectors`) is a signed motion vector field, so looking dark or black is normal when:
 
-1. **Is the input actually moving?** A still image or a paused movie gives flow = 0, i.e. pure
-   black. Worse, **a still image only arrives once**, so flow is never computed at all (black
-   forever). Play a Movie File In, use a camera, or feed moving material
-2. **UV mode (the default) normalises by resolution, so the values are tiny** (even motion of 22%
-   of the frame width per second is dx ≈ 0.004/frame). **That is black to the eye.** To see it:
-   - Amplify ×20–50 with a **Math TOP** (Multiply), or lift it with a **Level TOP**
-   - To see negatives too, **×N then +0.5 offset** in a Math TOP (R/G become visible around 0.5)
-   - Setting Output Units to **Pixels** makes the numbers larger (moving areas look blown out)
-3. To use it as data, turn it into numbers with a **TOP to CHOP** (no display needed)
+1. **The input is static or paused**: zero motion produces `0` (black), and a still TOP only cooks once so no frame pair exists yet. Feed a playing Movie File In, camera, or animated TOP.
+2. **Values are small or negative**: use `Gain` directly on the TOP, or inspect signed values with a **Math TOP** (`×N` then `+0.5` offset) or **TOP to CHOP**.
+3. **Vision attenuation on fast motion**: Apple Vision's dense optical flow estimator naturally smooths/attenuates large per-frame displacements (observed in TouchDesigner `2025.33550` testing: direction and unit conversion are exact, while raw Vision pixel displacement is lower than ground truth on fast-moving shapes). Increase `Gain` or `Accuracy` if stronger force response is needed.
 
-> Verification: running `VNGenerateOpticalFlowRequest` on a synthetic input where an object moves
-> +30 px between two frames measured **a maximum flow of ≈ 23 px with a negative dx in the moving
-> region** (both detection and direction correct). The plugin is fine; a black picture means
-> either a static input or small, unamplified values as above.
+### Implementation Notes
 
-### Notes
-
-- The very first frame produces no output (there is no previous frame)
-- A resolution change discards the previous frame and starts over
+- Runs `VNGenerateOpticalFlowRequestRevision2` asynchronously on a worker thread so TouchDesigner's main cook thread stays non-blocking.
+- Skips redundant CPU copies and GPU `uploadBuffer` calls when no new result serial is ready.
+- Changing `Output`, `Output Units`, or `Gain` immediately reformats the last raw flow on the worker thread without re-running Vision (works even on a paused input).
+- Retains `OP_SmartRef<OP_TOPDownloadResult>` directly for the previous frame (zero-copy previous frame storage).
+- Automatically resets the previous frame on resolution change, `Active` toggle, input TOP swap/disconnect (`opId`), `Flip` toggle, `Manual Timing` toggle, or backward `Timestamp` jump.
+- Reports Vision / `CVPixelBuffer` errors and warnings directly on the TOP node (`getErrorString()` / `getWarningString()`).
 
 ### Build
 
-```
+```zsh
 cd VisionFlow && ./build.sh   # → build/VisionFlowTOP.plugin
 ```
 
-## 日本語
+If your installed TouchDesigner build uses a different SDK `common` version than `common/td_app.sh` expects:
 
-入力 TOP の連続フレームから**オプティカルフロー(動きベクトル場)**を生成する。
-**Windows+NVIDIA 専用の Optical Flow TOP の macOS 代替**。
-`VNGenerateOpticalFlowRequest`。
+```zsh
+cd VisionFlow && TD_APP=/Applications/TouchDesigner.app TD_ALLOW_OTHER_COMMON=1 ./build.sh
+```
 
-### 実測(M2・1280x720・Accuracy=Medium)
+---
 
-- 解析 約64ms → **約15fps**。非同期実行で TD 本体は 60fps を維持
-- 出力は入力と同解像度の RG32Float
+## 繁體中文
 
-### 出力仕様
+從輸入 TOP 的連續影格計算**光流（Optical Flow，動態向量場）**，底層採用 Apple Vision 的 `VNGenerateOpticalFlowRequest`（`VNGenerateOpticalFlowRequestRevision2`）。
+此插件為 TouchDesigner 內僅限 Windows + NVIDIA 的 **Optical Flow TOP** 之 macOS 替代方案，並可直接對接 `particlesGpu` 等下游客戶端。
 
-RG32Float の2チャンネルテクスチャ。R=dx, G=dy(前フレーム→現フレームの移動量)。
+### 輸出與單位
 
-| Units | 値 |
+- **方向定義**：**正向光流（Forward Flow，`prev → cur`）**。向右移動為 `+R`，向上移動為 `+G`（`+y Up`）；三種單位模式及 `Flip Image Vertically` 開關切換下皆保持一致。
+- **`Output = Visualize (Color)`（預設）**：RGBA8 色彩可視化（色相 = 畫面空間方向、亮度 = 速度，每格自動縮放）。
+- **`Output = Flow Vectors (RG32Float)`**：雙通道 `RG32Float` 向量場（`R = dx`、`G = dy`，統一為 `+y Up`）：
+
+| Output Units | 換算公式 | 說明 |
+|---|---|---|
+| **Optical Flow TOP (Width/s, +y Up)** *（預設）* | `R = (dx / (W * dt)) * GainX`<br>`G = (sdy / (W * dt)) * GainY` | R 與 G 均除以影像寬度 `W` 與實測時間差 `dt`（秒），對齊原生 Optical Flow TOP 與 `particlesGpu`。當 `dt <= 1e-6` 或非有限值時輸出 `0` 以防 `NaN`/`Inf`。 |
+| **UV (Normalized, +v Up)** | `R = (dx / W) * GainX`<br>`G = (sdy / H) * GainY` | 以解析度正規化的單次位移（`+v` 向上）。 |
+| **Pixels (+y Up)** | `R = dx * GainX`<br>`G = sdy * GainY` | 以像素為單位的位移（`+y` 向上）。 |
+
+其中 `sdy = flip ? -dy : dy`，確保不論 `Flip` 開關狀態如何，Y 軸方向皆與 TouchDesigner 的 `+y Up` 座標系一致。
+
+### 時間差（`dt`）機制
+
+- **`Manual Timing = Off`（預設）**：自動以 `std::chrono::steady_clock` 單調時鐘計算兩次送檢影格之間的實際經過時間 `dt`。
+- **`Manual Timing = On`**：可將 `absTime.seconds` 或影片播放時間戳（秒）綁定至 `Timestamp`，適用於離線非即時輸出或與影片同步：
+  - 重複的 `Timestamp` 會自動跳過，不重複送出分析。
+  - 時間戳倒轉（例如 seek 或 loop 回頭）會自動重置前幀，避免產生異常尖峰或 `NaN`/`Inf`。
+
+### 參數一覽
+
+| 參數名稱 | 說明 |
 |---|---|
-| UV (既定) | 解像度で正規化。**+v は画面上向き**(TD の uv 系に整合。Vision の y 下向きから符号反転済み) |
-| Pixels | Vision の生値(画素単位・+y は画面下向き) |
-
-例: 60fps で画面幅の 22%/秒 の動き → UV 単位で dx ≈ 0.0037/frame(実測一致を確認済み)。
-
-### パラメータ
-
-| 名前 | 内容 |
-|---|---|
-| Active | 解析の実行 On/Off |
-| Accuracy | Low / Medium(既定)/ High / Very High。高精度ほど遅い |
-| **Output** | **Visualize(RGBA8・色で可視化・既定) / Flow Vectors(RG32Float・下流で使う用)** |
-| Output Units | UV / Pixels(Flow時のみ意味を持つ) |
-| Flip Image Vertically | 入力の上下反転(既定On・必須) |
+| Active | 開啟／關閉分析；切換時自動重置前幀。 |
+| Accuracy | Low (Fast) / Medium *（預設）* / High / Very High (Slow)；精度愈高耗時愈長。 |
+| **Output** | **Visualize (Color)** *（RGBA8，預設）* / **Flow Vectors (RG32Float)** *（供下游節點使用）* |
+| **Output Units** | **Optical Flow TOP (Width/s, +y Up)** *（預設）* / **UV (Normalized, +v Up)** / **Pixels (+y Up)** |
+| **Gain** | XY 輸出倍率 *（預設 `1.0, 1.0`，滑桿 `0.0–5.0`）*；即使畫面靜止亦會即時生效。 |
+| Manual Timing | 啟用手動時間戳模式 *（預設 Off）*。 |
+| Timestamp | 手動輸入時間戳（秒）*（預設 `0.0`，僅於 `Manual Timing = On` 時啟用）*。 |
+| Flip Image Vertically | 送入 Vision 前是否上下翻轉影像 *（預設 On）*；開或關皆會維持正確輸出行序與 `+y Up` 方向。 |
 
 ### Info CHOP
 
-`executes / submits / analyzes / analyze_ms`。
+提供 5 條 channel：`executes`、`submits`、`analyzes`、`analyze_ms`、`dt`（最近一次比對的 `prev → cur` 實際時間差，單位為秒）。
 
-### 黒い画面に見えるとき（重要）
+### 畫面偏黑與幅度調整說明
 
-**一番かんたん: `Output` を `Visualize (Color)` にする。** 動きが色（向き=色相・速さ=明るさ）で
-そのまま見える（増幅ノード不要）。生ベクトルが要るとき（下流でフロー値を使う）だけ `Flow` にする。
+**快速預覽請保持 `Output = Visualize (Color)`。** 需要將向量場送往 `particlesGpu`、Displace TOP 或 Shader 時，再切至 `Flow Vectors (RG32Float)`。
 
-オプティカルフローの生出力（`Flow`）は「動きベクトル場」なので、**そのままだとほぼ黒く見えるのが
-正常**。Nvidia の Optical Flow TOP も同じ。以下を確認する:
+原始光流（`Flow Vectors`）為帶正負號的向量場，畫面看起來偏暗或全黑屬正常現象：
 
-1. **入力が動いている映像か**。静止画・止まった映像だとフローは 0 = 真っ黒。
-   さらに**静止画は1フレームしか来ない**ので、フロー自体が一度も計算されない
-   （＝ずっと黒）。Movie File In を再生する / カメラ / 動く素材を入れる
-2. **UV モード（既定）は解像度で正規化するので値がとても小さい**（例: 画面幅22%/秒の
-   動きでも dx ≈ 0.004/frame）。**そのままでは肉眼で黒**。可視化するには:
-   - **Math TOP**（Multiply）で ×20〜50 して増幅、または **Level TOP** で持ち上げる
-   - 負値も見たいなら Math TOP で **×N した後に +0.5 オフセット**（R/G が 0.5 中心で見える）
-   - Output Units を **Pixels** にすると値が大きくなる（動いた所が白飛び気味に見える）
-3. データとして使うなら **TOP to CHOP** で数値化する（表示は不要）
+1. **輸入靜止或暫停**：無位移時輸出為 `0`（全黑）；靜態圖片只會 cook 一次，無法構成前後影格對。請輸入播放中的影片、攝影機或動態畫面。
+2. **數值偏小或為負值**：可直接調高節點上的 `Gain`，或接 **Math TOP**（先乘倍率再 `+0.5` 位移）觀察正負方向，亦可接 **TOP to CHOP** 讀取數值。
+3. **快速移動時的 Vision 幅度衰減**：於 TouchDesigner `2025.33550` 實機驗證中，正向方向與單位換算皆準確無誤，但 Apple Vision 的稠密光流演算法對大單幀位移會有固有平滑衰減；如用於 `particlesGpu` 需要較強推力，可調高 `Gain` 或改用較高的 `Accuracy`。
 
-> 検証: 2フレーム間で物体を +30px 動かした合成入力で `VNGenerateOpticalFlowRequest` を実行し、
-> **最大フロー ≈ 23px・動いた領域で dx が負**（動き検出・方向とも正しい）を実測確認済み。
-> プラグインは正常。黒く見えるのは上記の「入力が静止」か「値が小さく未増幅」が原因。
+### 實作重點
 
-### 注意
+- 以背景執行緒非同步執行 `VNGenerateOpticalFlowRequestRevision2`（GPU / ANE），不阻塞 TouchDesigner 主 cook 執行緒。
+- 比對 `myUploadedSerial`，無新分析結果時跳過冗餘 CPU 拷貝與 GPU `uploadBuffer`。
+- 切換 `Output`、`Output Units` 或調整 `Gain` 時，於背景執行緒直接以最近一次原始光流重新格式化輸出，無需重跑 Vision（靜態畫面亦會即時更新）。
+- 直接保留 `OP_SmartRef<OP_TOPDownloadResult>` 作為前幀緩衝，避免每格全幀 CPU 複製。
+- 解析度變更、`Active` 切換、輸入 TOP 更換或斷開（比對 `opId`）、`Flip` 切換、`Manual Timing` 切換、或 `Timestamp` 倒跳時，皆會自動重置前幀。
+- Vision 與 `CVPixelBuffer` 錯誤／警告會直接透過節點的 `getErrorString()` / `getWarningString()` 回報。
 
-- 最初の1フレームは前フレームが無いので出力されない
-- 解像度が変わると前フレームを破棄して仕切り直す
+### 編譯方式
 
-### ビルド
-
-```
+```zsh
 cd VisionFlow && ./build.sh   # → build/VisionFlowTOP.plugin
+```
+
+若本機安裝的 TouchDesigner 版本與 `common/td_app.sh` 預期的 SDK `common` 版本不同，可指定 `TD_APP` 與 `TD_ALLOW_OTHER_COMMON=1`：
+
+```zsh
+cd VisionFlow && TD_APP=/Applications/TouchDesigner.app TD_ALLOW_OTHER_COMMON=1 ./build.sh
 ```

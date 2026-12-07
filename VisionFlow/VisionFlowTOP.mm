@@ -4,9 +4,10 @@
 // Windows+NVIDIA 専用の Optical Flow TOP の macOS 代替。
 // VNGenerateOpticalFlowRequest(Revision2 は GPU/ANE 実行)。
 //
-// 出力: RG32Float の 2チャンネルテクスチャ。R=dx, G=dy。
-//   Units=Pixels: Vision の生値(画素単位。+y は画面下向き)
-//   Units=UV:     解像度で正規化し dy の符号を反転(TD の uv 系。+v は画面上向き)
+// 出力: RG32Float の 2チャンネルテクスチャ。R=dx, G=dy(すべて +y 上向きに統一)。
+//   Units=OpticalFlowTOP: 幅と経過時間 dt で正規化(Width/s、Optical Flow TOP 互換)
+//   Units=UV:             解像度で正規化(TD の uv 系、+v 上向き)
+//   Units=Pixels:         画素単位(+y 上向き)
 //
 // 実装: ワーカースレッドが前フレームを保持し、前→現フレームのフローを推定。
 // cook はブロックしない(結果は1〜2フレーム遅れ)。
@@ -22,6 +23,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -32,6 +34,27 @@ using namespace TD;
 
 namespace {
 
+enum class FlowUnits
+{
+    OpticalFlowTOP = 0, // R = dx / (fw * dt) * gainX, G = sdy / (fw * dt) * gainY
+    UV             = 1, // R = dx / fw * gainX,        G = sdy / fh * gainY
+    Pixels         = 2, // R = dx * gainX,             G = sdy * gainY
+};
+
+struct FormatParams
+{
+    FlowUnits units = FlowUnits::OpticalFlowTOP;
+    bool visualize = true;
+    float gainX = 1.0f;
+    float gainY = 1.0f;
+
+    bool operator!=(const FormatParams& o) const
+    {
+        return units != o.units || visualize != o.visualize ||
+               gainX != o.gainX || gainY != o.gainY;
+    }
+};
+
 struct FrameResult
 {
     std::vector<uint8_t> data;
@@ -41,10 +64,29 @@ struct FrameResult
     bool rgba = false;   // true=RGBA8可視化 / false=RG32Floatの生フロー
 };
 
+struct RawFlowBuffer
+{
+    std::vector<float> data;   // fw * fh * 2 (raw dx, dy in Vision row order)
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool flip = true;
+    double dt = 0.0;           // 比較した prev→cur 間の実経過時間(秒)
+};
+
+struct PendingJob
+{
+    OP_SmartRef<OP_TOPDownloadResult> download;
+    int accuracy = 1;
+    bool flip = true;
+    bool resetPrev = false;
+    double timestampSec = 0.0;
+};
+
 class VisionFlowTOP : public TOP_CPlusPlusBase
 {
 public:
-    VisionFlowTOP(const OP_NodeInfo*, TOP_Context* context) : myContext(context)
+    VisionFlowTOP(const OP_NodeInfo*, TOP_Context* context)
+        : myContext(context), myStartTime(std::chrono::steady_clock::now())
     {
         myWorker = std::thread([this] { workerLoop(); });
     }
@@ -69,26 +111,127 @@ public:
     {
         myExecCount++;
         const bool active = inputs->getParInt("Active") != 0;
-        myFlip = inputs->getParInt("Flip") != 0;
-        myUV = strcmp(inputs->getParString("Units"), "uv") == 0;
-        myVisualize = strcmp(inputs->getParString("Output"), "visualize") == 0;
+        const bool flip = inputs->getParInt("Flip") != 0;
+        const bool manualTiming = inputs->getParInt("Manualtiming") != 0;
+        const double manualTs = manualTiming ? inputs->getParDouble("Timestamp") : 0.0;
+        inputs->enablePar("Timestamp", manualTiming);
+
+        const char* u = inputs->getParString("Units");
+        const FlowUnits units = (strcmp(u, "opticalflow") == 0) ? FlowUnits::OpticalFlowTOP
+                              : (strcmp(u, "pixels") == 0)      ? FlowUnits::Pixels
+                                                                : FlowUnits::UV;
+        const bool visualize = strcmp(inputs->getParString("Output"), "visualize") == 0;
+
+        double gx = 1.0, gy = 1.0;
+        inputs->getParDouble2("Gain", gx, gy);
+
+        FormatParams fmt;
+        fmt.units = units;
+        fmt.visualize = visualize;
+        fmt.gainX = std::isfinite(gx) ? (float)gx : 1.0f;
+        fmt.gainY = std::isfinite(gy) ? (float)gy : 1.0f;
+
         const char* a = inputs->getParString("Accuracy");
-        myAccuracy = (strcmp(a, "veryhigh") == 0) ? 3
-                   : (strcmp(a, "high") == 0)     ? 2
-                   : (strcmp(a, "medium") == 0)   ? 1 : 0;
+        const int accuracy = (strcmp(a, "veryhigh") == 0) ? 3
+                           : (strcmp(a, "high") == 0)     ? 2
+                           : (strcmp(a, "medium") == 0)   ? 1 : 0;
+
+        if (!myFormatInitialized || fmt != myLastFormat) {
+            std::lock_guard<std::mutex> lock(myMutex);
+            myReqFormat = fmt;
+            if (myFormatInitialized)
+                myReformatRequested = true;
+            myFormatInitialized = true;
+            myLastFormat = fmt;
+            myCond.notify_one();
+        }
 
         const OP_TOPInput* top = inputs->getInputTOP(0);
-        if (active && top && top->totalCooks != myLastCookSeen) {
+
+        auto markResetPrev = [this] {
+            myNeedsResetPrev = true;
+            myLastCookSeen = -1;
+            myHasAcceptedManualTs = false;
+        };
+
+        if (!active) {
+            if (myWasActive)
+                markResetPrev();
+            myWasActive = false;
+        } else {
+            if (!myWasActive)
+                markResetPrev();
+            myWasActive = true;
+        }
+
+        if (!top) {
+            if (myHasInput) {
+                markResetPrev();
+                myLastOpId = 0;
+                myHasInput = false;
+            }
+        } else {
+            if (!myHasInput || top->opId != myLastOpId) {
+                markResetPrev();
+                myLastOpId = top->opId;
+                myHasInput = true;
+            }
+        }
+
+        if (myFlipInitialized && flip != myLastFlip)
+            markResetPrev();
+        myFlipInitialized = true;
+        myLastFlip = flip;
+
+        if (myManualTimingInitialized && manualTiming != myLastManualTiming)
+            markResetPrev();
+        myManualTimingInitialized = true;
+        myLastManualTiming = manualTiming;
+
+        bool shouldSubmit = false;
+        if (active && top) {
+            if (manualTiming) {
+                if (std::isfinite(manualTs)) {
+                    if (!myHasAcceptedManualTs) {
+                        shouldSubmit = true;
+                    } else if (manualTs < myLastAcceptedManualTs) {
+                        myNeedsResetPrev = true;
+                        shouldSubmit = true;
+                    } else if (manualTs > myLastAcceptedManualTs) {
+                        shouldSubmit = true;
+                    }
+                }
+            } else {
+                shouldSubmit = (top->totalCooks != myLastCookSeen);
+            }
+        }
+
+        if (shouldSubmit) {
             std::unique_lock<std::mutex> lock(myMutex, std::try_to_lock);
             if (lock.owns_lock() && !myHasPending && !myBusy) {
                 OP_TOPInputDownloadOptions opts;
                 opts.pixelFormat = OP_PixelFormat::BGRA8Fixed;
-                opts.verticalFlip = myFlip;
-                myPending = top->downloadTexture(opts, nullptr);
-                if (myPending) {
+                opts.verticalFlip = flip;
+                OP_SmartRef<OP_TOPDownloadResult> dl = top->downloadTexture(opts, nullptr);
+                if (dl) {
+                    const double tsSec = manualTiming
+                        ? manualTs
+                        : std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - myStartTime).count();
+
+                    myPending.download = std::move(dl);
+                    myPending.accuracy = accuracy;
+                    myPending.flip = flip;
+                    myPending.resetPrev = myNeedsResetPrev;
+                    myPending.timestampSec = tsSec;
+                    myNeedsResetPrev = false;
                     myHasPending = true;
                     mySubmitCount++;
                     myLastCookSeen = top->totalCooks;
+                    if (manualTiming) {
+                        myLastAcceptedManualTs = manualTs;
+                        myHasAcceptedManualTs = true;
+                    }
                     lock.unlock();
                     myCond.notify_one();
                 }
@@ -98,10 +241,10 @@ public:
         FrameResult frame;
         {
             std::lock_guard<std::mutex> lock(myMutex);
-            if (myResult.data.empty())
+            if (myResult.serial == myUploadedSerial || myResult.data.empty())
                 return;
-            frame = myResult;
-            myUploadedSerial = myResult.serial;
+            frame = std::move(myResult);
+            myUploadedSerial = frame.serial;
         }
 
         TOP_UploadInfo info;
@@ -137,12 +280,10 @@ public:
             manager->appendMenu(p, 4, names, labels);
         }
         {
-            // 出力: flow=生ベクトル(RG32Float・下流で使う用) / visualize=色で可視化(RGBA8・
-            // 向き=色相・速さ=明るさ。増幅ノード無しでそのまま見える)
             OP_StringParameter p("Output");
             p.label = "Output";
             p.page = "Vision Flow";
-            p.defaultValue = "visualize";   // 既定は色可視化(そのまま動きが見える)
+            p.defaultValue = "visualize";
             const char* names[] = {"flow", "visualize"};
             const char* labels[] = {"Flow Vectors (RG32Float)", "Visualize (Color)"};
             manager->appendMenu(p, 2, names, labels);
@@ -151,10 +292,42 @@ public:
             OP_StringParameter p("Units");
             p.label = "Output Units";
             p.page = "Vision Flow";
-            p.defaultValue = "uv";
-            const char* names[] = {"uv", "pixels"};
-            const char* labels[] = {"UV (Normalized, +v Up)", "Pixels (+y Down)"};
-            manager->appendMenu(p, 2, names, labels);
+            p.defaultValue = "opticalflow";
+            const char* names[] = {"opticalflow", "uv", "pixels"};
+            const char* labels[] = {
+                "Optical Flow TOP (Width/s, +y Up)",
+                "UV (Normalized, +v Up)",
+                "Pixels (+y Up)"
+            };
+            manager->appendMenu(p, 3, names, labels);
+        }
+        {
+            OP_NumericParameter p("Gain");
+            p.label = "Gain";
+            p.page = "Vision Flow";
+            p.defaultValues[0] = 1.0;
+            p.defaultValues[1] = 1.0;
+            p.minSliders[0] = 0.0;
+            p.maxSliders[0] = 5.0;
+            p.minSliders[1] = 0.0;
+            p.maxSliders[1] = 5.0;
+            manager->appendFloat(p, 2);
+        }
+        {
+            OP_NumericParameter p("Manualtiming");
+            p.label = "Manual Timing";
+            p.page = "Vision Flow";
+            p.defaultValues[0] = 0;
+            manager->appendToggle(p);
+        }
+        {
+            OP_NumericParameter p("Timestamp");
+            p.label = "Timestamp";
+            p.page = "Vision Flow";
+            p.defaultValues[0] = 0.0;
+            p.minSliders[0] = 0.0;
+            p.maxSliders[0] = 10.0;
+            manager->appendFloat(p);
         }
         {
             OP_NumericParameter p("Flip");
@@ -165,43 +338,81 @@ public:
         }
     }
 
-    int32_t getNumInfoCHOPChans(void*) override { return 4; }
+    int32_t getNumInfoCHOPChans(void*) override { return 5; }
     void getInfoCHOPChan(int32_t index, OP_InfoCHOPChan* chan, void*) override
     {
-        const char* names[4] = {"executes", "submits", "analyzes", "analyze_ms"};
-        float values[4] = {(float)myExecCount, (float)mySubmitCount, (float)myAnalyzeCount,
-                           myAnalyzeMs.load()};
+        const char* names[5] = {"executes", "submits", "analyzes", "analyze_ms", "dt"};
+        float values[5] = {
+            (float)myExecCount,
+            (float)mySubmitCount,
+            (float)myAnalyzeCount,
+            myAnalyzeMs.load(),
+            myLastDtSec.load()
+        };
         chan->name->setString(names[index]);
         chan->value = values[index];
     }
 
+    void getErrorString(OP_String* error, void*) override
+    {
+        std::lock_guard<std::mutex> lock(myMutex);
+        if (!myErrorMsg.empty())
+            error->setString(myErrorMsg.c_str());
+    }
+
+    void getWarningString(OP_String* warning, void*) override
+    {
+        std::lock_guard<std::mutex> lock(myMutex);
+        if (!myWarningMsg.empty())
+            warning->setString(myWarningMsg.c_str());
+    }
+
 private:
-    // ---------------------------------------------------------- worker
+    void setStatusMessages(const std::string& err, const std::string& warn)
+    {
+        std::lock_guard<std::mutex> lock(myMutex);
+        myErrorMsg = err;
+        myWarningMsg = warn;
+    }
 
     void workerLoop()
     {
         while (true) {
-            OP_SmartRef<OP_TOPDownloadResult> download;
-            int accuracy;
-            bool uv, visualize;
+            PendingJob job;
+            bool hasJob = false;
+            bool reformatOnly = false;
+            FormatParams fmt;
             {
                 std::unique_lock<std::mutex> lock(myMutex);
-                myCond.wait(lock, [this] { return myQuit || myHasPending; });
+                myCond.wait(lock, [this] {
+                    return myQuit || myHasPending || myReformatRequested;
+                });
                 if (myQuit)
                     return;
-                download = std::move(myPending);
-                myHasPending = false;
+                fmt = myReqFormat;
+                if (myHasPending) {
+                    job = std::move(myPending);
+                    myHasPending = false;
+                    myReformatRequested = false;
+                    hasJob = true;
+                } else if (myReformatRequested) {
+                    myReformatRequested = false;
+                    reformatOnly = true;
+                }
                 myBusy = true;
-                accuracy = myAccuracy;
-                uv = myUV;
-                visualize = myVisualize;
             }
+
             FrameResult result;
-            const auto t0 = std::chrono::steady_clock::now();
-            analyze(download, accuracy, uv, visualize, result);
-            myAnalyzeMs = std::chrono::duration<float, std::milli>(
-                              std::chrono::steady_clock::now() - t0).count();
-            myAnalyzeCount++;
+            if (hasJob) {
+                const auto t0 = std::chrono::steady_clock::now();
+                analyze(job, fmt, result);
+                myAnalyzeMs = std::chrono::duration<float, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+                myAnalyzeCount++;
+            } else if (reformatOnly && !myLastRawFlow.data.empty()) {
+                formatFlow(myLastRawFlow, fmt, result);
+            }
+
             {
                 std::lock_guard<std::mutex> lock(myMutex);
                 if (!result.data.empty()) {
@@ -213,62 +424,94 @@ private:
         }
     }
 
-    void analyze(OP_SmartRef<OP_TOPDownloadResult>& download, int accuracy, bool uv,
-                 bool visualize, FrameResult& out)
+    void analyze(PendingJob& job, const FormatParams& fmt, FrameResult& out)
     {
-        if (!download)
+        if (job.resetPrev) {
+            myPrevDownload.release();
+            myPrevW = 0;
+            myPrevH = 0;
+            myHasPrevTimestamp = false;
+            myLastDtSec = 0.0f;
+        }
+        if (!job.download)
             return;
-        void* data = download->getData();
-        const uint32_t w = download->textureDesc.width;
-        const uint32_t h = download->textureDesc.height;
-        if (!data || w == 0 || h == 0)
+        void* curData = job.download->getData();
+        const uint32_t w = job.download->textureDesc.width;
+        const uint32_t h = job.download->textureDesc.height;
+        const size_t requiredBytes = (size_t)w * h * 4;
+        if (!curData || w == 0 || h == 0 || job.download->size < requiredBytes) {
+            setStatusMessages("", "VisionFlow: invalid or undersized input download buffer.");
             return;
+        }
 
-        // 解像度が変わったら前フレームを破棄
-        if (myPrevW != w || myPrevH != h)
-            myPrev.clear();
+        if (myPrevW != w || myPrevH != h) {
+            myPrevDownload.release();
+            myPrevW = 0;
+            myPrevH = 0;
+            myHasPrevTimestamp = false;
+            myLastDtSec = 0.0f;
+        }
 
         @autoreleasepool {
-            if (!myPrev.empty()) {
-                CVPixelBufferRef cur = nullptr, prev = nullptr;
-                CVPixelBufferCreateWithBytes(nullptr, w, h, kCVPixelFormatType_32BGRA,
-                                             data, w * 4, nullptr, nullptr, nullptr, &cur);
-                CVPixelBufferCreateWithBytes(nullptr, w, h, kCVPixelFormatType_32BGRA,
-                                             myPrev.data(), w * 4, nullptr, nullptr, nullptr,
-                                             &prev);
-                if (cur && prev) {
-                    // target=前フレーム、handler=現フレーム(前→現の移動ベクトル)
-                    VNGenerateOpticalFlowRequest* request =
-                        [[VNGenerateOpticalFlowRequest alloc]
-                            initWithTargetedCVPixelBuffer:prev options:@{}];
-                    request.computationAccuracy =
-                        (accuracy == 3) ? VNGenerateOpticalFlowRequestComputationAccuracyVeryHigh
-                      : (accuracy == 2) ? VNGenerateOpticalFlowRequestComputationAccuracyHigh
-                      : (accuracy == 1) ? VNGenerateOpticalFlowRequestComputationAccuracyMedium
-                                        : VNGenerateOpticalFlowRequestComputationAccuracyLow;
-                    request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float;
+            if (myPrevDownload && myHasPrevTimestamp) {
+                const double dt = job.timestampSec - myPrevTimestampSec;
+                void* prevData = myPrevDownload->getData();
+                if (dt > 1e-6 && std::isfinite(dt) &&
+                    prevData && myPrevDownload->size >= requiredBytes) {
+                    CVPixelBufferRef cur = nullptr, prev = nullptr;
+                    const CVReturn curErr = CVPixelBufferCreateWithBytes(
+                        nullptr, w, h, kCVPixelFormatType_32BGRA,
+                        curData, (size_t)w * 4, nullptr, nullptr, nullptr, &cur);
+                    const CVReturn prevErr = CVPixelBufferCreateWithBytes(
+                        nullptr, w, h, kCVPixelFormatType_32BGRA,
+                        prevData, (size_t)w * 4, nullptr, nullptr, nullptr, &prev);
+                    if (curErr == kCVReturnSuccess && prevErr == kCVReturnSuccess && cur && prev) {
+                        VNGenerateOpticalFlowRequest* request =
+                            [[VNGenerateOpticalFlowRequest alloc]
+                                initWithTargetedCVPixelBuffer:cur options:@{}];
+                        request.revision = VNGenerateOpticalFlowRequestRevision2;
+                        request.computationAccuracy =
+                            (job.accuracy == 3) ? VNGenerateOpticalFlowRequestComputationAccuracyVeryHigh
+                          : (job.accuracy == 2) ? VNGenerateOpticalFlowRequestComputationAccuracyHigh
+                          : (job.accuracy == 1) ? VNGenerateOpticalFlowRequestComputationAccuracyMedium
+                                                : VNGenerateOpticalFlowRequestComputationAccuracyLow;
+                        request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float;
 
-                    VNImageRequestHandler* handler =
-                        [[VNImageRequestHandler alloc] initWithCVPixelBuffer:cur options:@{}];
-                    if ([handler performRequests:@[request] error:nil]) {
-                        VNPixelBufferObservation* obs = request.results.firstObject;
-                        if (obs)
-                            copyFlow(obs.pixelBuffer, uv, visualize, out);
+                        VNImageRequestHandler* handler =
+                            [[VNImageRequestHandler alloc] initWithCVPixelBuffer:prev options:@{}];
+                        NSError* nsError = nil;
+                        if ([handler performRequests:@[request] error:&nsError]) {
+                            setStatusMessages("", "");
+                            VNPixelBufferObservation* obs = request.results.firstObject;
+                            if (obs && copyRawFlow(obs.pixelBuffer, job.flip, dt, myLastRawFlow)) {
+                                myLastDtSec = (float)dt;
+                                formatFlow(myLastRawFlow, fmt, out);
+                            }
+                        } else {
+                            std::string msg = "VNGenerateOpticalFlowRequest failed";
+                            if (nsError && nsError.localizedDescription) {
+                                msg += ": ";
+                                msg += nsError.localizedDescription.UTF8String;
+                            }
+                            setStatusMessages(msg, "");
+                        }
+                    } else {
+                        setStatusMessages("", "VisionFlow: CVPixelBufferCreateWithBytes failed.");
                     }
+                    if (cur)
+                        CVPixelBufferRelease(cur);
+                    if (prev)
+                        CVPixelBufferRelease(prev);
                 }
-                if (cur)
-                    CVPixelBufferRelease(cur);
-                if (prev)
-                    CVPixelBufferRelease(prev);
             }
-            // 現フレームを次回の「前フレーム」として保存
-            myPrev.assign((const uint8_t*)data, (const uint8_t*)data + (size_t)w * h * 4);
+            myPrevDownload = std::move(job.download);
             myPrevW = w;
             myPrevH = h;
+            myPrevTimestampSec = job.timestampSec;
+            myHasPrevTimestamp = true;
         }
     }
 
-    // HSV(h,s,v ∈ 0..1)→ RGB 8bit
     static void hsv2rgb(float h, float s, float v, uint8_t& r, uint8_t& g, uint8_t& b)
     {
         h = h - (float)floor(h);
@@ -289,95 +532,157 @@ private:
         b = (uint8_t)std::clamp(bf * 255.0f, 0.0f, 255.0f);
     }
 
-    // Vision のフロー(top-down)を TD 向けに行反転してコピー。
-    // visualize=false: 生ベクトル RG32Float(UVモードは正規化・dy符号反転で +v 上向き)
-    // visualize=true : RGBA8 で色可視化(向き=色相・速さ=明るさ・フレーム最大で自動スケール)
-    static void copyFlow(CVPixelBufferRef flow, bool uv, bool visualize, FrameResult& out)
+    static bool copyRawFlow(CVPixelBufferRef flow, bool flip, double dt, RawFlowBuffer& dstRaw)
     {
         if (!flow)
-            return;
+            return false;
         CVPixelBufferLockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
         const uint32_t fw = (uint32_t)CVPixelBufferGetWidth(flow);
         const uint32_t fh = (uint32_t)CVPixelBufferGetHeight(flow);
         const size_t stride = CVPixelBufferGetBytesPerRow(flow);
         const uint8_t* src = (const uint8_t*)CVPixelBufferGetBaseAddress(flow);
+        bool ok = false;
         if (src && fw && fh) {
-            out.width = fw;
-            out.height = fh;
-            out.rgba = visualize;
-            if (!visualize) {
-                out.data.resize((size_t)fw * fh * 2 * sizeof(float));
-                float* dst = (float*)out.data.data();
-                const float su = uv ? 1.0f / (float)fw : 1.0f;
-                const float sv = uv ? -1.0f / (float)fh : 1.0f;
-                for (uint32_t y = 0; y < fh; y++) {
-                    const float* row = (const float*)(src + (size_t)y * stride);
-                    float* drow = dst + (size_t)(fh - 1 - y) * fw * 2;
-                    for (uint32_t x = 0; x < fw; x++) {
-                        drow[x * 2 + 0] = row[x * 2 + 0] * su;
-                        drow[x * 2 + 1] = row[x * 2 + 1] * sv;
+            dstRaw.width = fw;
+            dstRaw.height = fh;
+            dstRaw.flip = flip;
+            dstRaw.dt = dt;
+            dstRaw.data.resize((size_t)fw * fh * 2);
+            float* dst = dstRaw.data.data();
+            for (uint32_t y = 0; y < fh; y++) {
+                const float* row = (const float*)(src + (size_t)y * stride);
+                memcpy(dst + (size_t)y * fw * 2, row, (size_t)fw * 2 * sizeof(float));
+            }
+            ok = true;
+        }
+        CVPixelBufferUnlockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
+        return ok;
+    }
+
+    static void formatFlow(const RawFlowBuffer& raw, const FormatParams& fmt, FrameResult& out)
+    {
+        const uint32_t fw = raw.width;
+        const uint32_t fh = raw.height;
+        const bool flip = raw.flip;
+        if (raw.data.empty() || fw == 0 || fh == 0)
+            return;
+
+        const float* src = raw.data.data();
+        out.width = fw;
+        out.height = fh;
+        out.rgba = fmt.visualize;
+
+        const float ySign = flip ? -1.0f : 1.0f;
+
+        if (!fmt.visualize) {
+            out.data.resize((size_t)fw * fh * 2 * sizeof(float));
+            float* dst = (float*)out.data.data();
+
+            float su = 0.0f;
+            float sv = 0.0f;
+            switch (fmt.units) {
+                case FlowUnits::OpticalFlowTOP:
+                    if (raw.dt > 1e-6 && std::isfinite(raw.dt)) {
+                        const double invWdt = 1.0 / ((double)fw * raw.dt);
+                        su = (float)(invWdt * (double)fmt.gainX);
+                        sv = (float)(invWdt * (double)ySign * (double)fmt.gainY);
                     }
+                    break;
+                case FlowUnits::UV:
+                    su = fmt.gainX / (float)fw;
+                    sv = (ySign * fmt.gainY) / (float)fh;
+                    break;
+                case FlowUnits::Pixels:
+                    su = fmt.gainX;
+                    sv = ySign * fmt.gainY;
+                    break;
+            }
+
+            for (uint32_t y = 0; y < fh; y++) {
+                const float* row = src + (size_t)y * fw * 2;
+                const uint32_t dstY = flip ? (fh - 1 - y) : y;
+                float* drow = dst + (size_t)dstY * fw * 2;
+                for (uint32_t x = 0; x < fw; x++) {
+                    drow[x * 2 + 0] = row[x * 2 + 0] * su;
+                    drow[x * 2 + 1] = row[x * 2 + 1] * sv;
                 }
-            } else {
-                // フレーム最大の動き量でスケール(常に見える)
-                float maxMag = 0.0f;
-                for (uint32_t y = 0; y < fh; y++) {
-                    const float* row = (const float*)(src + (size_t)y * stride);
-                    for (uint32_t x = 0; x < fw; x++) {
-                        const float dx = row[x * 2], dy = row[x * 2 + 1];
-                        const float m = sqrtf(dx * dx + dy * dy);
-                        if (m > maxMag)
-                            maxMag = m;
-                    }
-                }
-                const float norm = std::max(maxMag * 0.5f, 1.0f);
-                out.data.resize((size_t)fw * fh * 4);
-                uint8_t* dst = out.data.data();
-                for (uint32_t y = 0; y < fh; y++) {
-                    const float* row = (const float*)(src + (size_t)y * stride);
-                    uint8_t* drow = dst + (size_t)(fh - 1 - y) * fw * 4;
-                    for (uint32_t x = 0; x < fw; x++) {
-                        const float dx = row[x * 2], dy = row[x * 2 + 1];
-                        const float mag = sqrtf(dx * dx + dy * dy);
-                        float ang = atan2f(dy, dx) / (2.0f * (float)M_PI);
-                        if (ang < 0) ang += 1.0f;
-                        const float v = std::min(1.0f, mag / norm);
-                        uint8_t r, g, b;
-                        hsv2rgb(ang, 1.0f, v, r, g, b);
-                        drow[x * 4 + 0] = r;
-                        drow[x * 4 + 1] = g;
-                        drow[x * 4 + 2] = b;
-                        drow[x * 4 + 3] = 255;
-                    }
+            }
+        } else {
+            float maxMagSq = 0.0f;
+            const size_t pixelCount = (size_t)fw * fh;
+            for (size_t i = 0; i < pixelCount; i++) {
+                const float dx = src[i * 2 + 0];
+                const float dy = src[i * 2 + 1];
+                const float m2 = dx * dx + dy * dy;
+                if (m2 > maxMagSq)
+                    maxMagSq = m2;
+            }
+            const float maxMag = sqrtf(maxMagSq);
+            const float norm = std::max(maxMag * 0.5f, 1.0f);
+            out.data.resize(pixelCount * 4);
+            uint8_t* dst = out.data.data();
+            for (uint32_t y = 0; y < fh; y++) {
+                const float* row = src + (size_t)y * fw * 2;
+                const uint32_t dstY = flip ? (fh - 1 - y) : y;
+                uint8_t* drow = dst + (size_t)dstY * fw * 4;
+                for (uint32_t x = 0; x < fw; x++) {
+                    const float dx = row[x * 2 + 0];
+                    const float dy = row[x * 2 + 1];
+                    const float sdy = ySign * dy;
+                    const float mag = sqrtf(dx * dx + dy * dy);
+                    float ang = atan2f(sdy, dx) / (2.0f * (float)M_PI);
+                    if (ang < 0) ang += 1.0f;
+                    const float v = std::min(1.0f, mag / norm);
+                    uint8_t r, g, b;
+                    hsv2rgb(ang, 1.0f, v, r, g, b);
+                    drow[x * 4 + 0] = r;
+                    drow[x * 4 + 1] = g;
+                    drow[x * 4 + 2] = b;
+                    drow[x * 4 + 3] = 255;
                 }
             }
         }
-        CVPixelBufferUnlockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
     }
 
-    // ---------------------------------------------------------- state
-
     TOP_Context* myContext;
+    std::chrono::steady_clock::time_point myStartTime;
     std::thread myWorker;
     std::mutex myMutex;
     std::condition_variable myCond;
     bool myQuit = false;
     bool myHasPending = false;
+    bool myReformatRequested = false;
     bool myBusy = false;
-    OP_SmartRef<OP_TOPDownloadResult> myPending;
+    PendingJob myPending;
+    FormatParams myReqFormat;
     FrameResult myResult;
     uint64_t mySerial = 0;
+    std::string myErrorMsg;
+    std::string myWarningMsg;
+
     uint64_t myUploadedSerial = 0;
     int64_t myLastCookSeen = -1;
-    int myAccuracy = 1;
-    std::atomic<bool> myFlip{true}, myUV{true}, myVisualize{false};
+    uint32_t myLastOpId = 0;
+    bool myHasInput = false;
+    bool myWasActive = false;
+    bool myFlipInitialized = false;
+    bool myLastFlip = true;
+    bool myManualTimingInitialized = false;
+    bool myLastManualTiming = false;
+    bool myHasAcceptedManualTs = false;
+    double myLastAcceptedManualTs = 0.0;
+    bool myFormatInitialized = false;
+    FormatParams myLastFormat;
+    bool myNeedsResetPrev = false;
 
-    // ワーカー専用(前フレーム保持)
-    std::vector<uint8_t> myPrev;
+    OP_SmartRef<OP_TOPDownloadResult> myPrevDownload;
     uint32_t myPrevW = 0, myPrevH = 0;
+    bool myHasPrevTimestamp = false;
+    double myPrevTimestampSec = 0.0;
+    RawFlowBuffer myLastRawFlow;
 
     std::atomic<int> myExecCount{0}, mySubmitCount{0}, myAnalyzeCount{0};
-    std::atomic<float> myAnalyzeMs{0.0f};
+    std::atomic<float> myAnalyzeMs{0.0f}, myLastDtSec{0.0f};
 };
 
 }   // namespace
